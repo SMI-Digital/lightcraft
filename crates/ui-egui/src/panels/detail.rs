@@ -355,7 +355,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let p = ui.painter_at(canvas);
     let turn = transformed.then_some((crop_pan, crop_angle));
-    let draw = |slot: Slot, r: Rect, clip: Rect| draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
+    // where each texture was painted, for the right-click menu's hit test (issue #4102)
+    let painted_at = std::cell::RefCell::new(Vec::new());
+    let draw = |slot: Slot, r: Rect, clip: Rect| {
+        let (what, rect, outline) = draw_slot(app, &p, id, ppp, &SlotDraw { slot, r, clip, turn });
+        painted_at.borrow_mut().extend(outline);
+        (what, rect)
+    };
     // soft proofing: a paper-white surround and the proof's name, as Lightroom shows it
     if app.ui.soft_proof && !fullscreen {
         proof_surround(app, &p, canvas);
@@ -407,11 +413,15 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let empty_wait = end_empty_wait(ui.ctx(), id, none_up, now);
     // a wipe shows the Before whole-frame render on its side of the line…
     let line = crate::region::wipe_line(wipe.cut, canvas);
-    draw_wipe_before(app, ui, &p, id, ppp, &wipe, show_before);
-    let camera_drawn = draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows), &camera_full);
+    let mut painted_at = painted_at.into_inner();
+    painted_at.extend(draw_wipe_before(app, ui, &p, id, ppp, &wipe, show_before));
+    let camera_drawn = draw_camera_full(app, &p, id, img_rect, display_aspect, window_cover(&windows), &camera_full).map(|(matched, outline)| {
+        painted_at.push(outline);
+        matched
+    });
     // …and the window renders go over the whole-frame ones, all of them, where they belong in the
     // frame (clipped to their pane, or their side of the line).
-    let drawn = draw_windows(app, &p, &window_ctx, &windows, [canvas, img_rect], (show_before, split));
+    let drawn = draw_windows(app, &p, &window_ctx, &windows, [canvas, img_rect], (show_before, split), &mut painted_at);
     let shown = shown_after_windows(shown, camera_drawn.is_some(), drawn);
     let grid = app.ui.composition_grid && !crop_tool && !split && !split_view && shown != "none";
     let grid_rect = grid.then(|| {
@@ -471,14 +481,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !fullscreen {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
     }
-    let before_turn = drawn_turn(app, id, Slot::Before, turn);
-    loupe_context_menu(
-        app,
-        ui,
-        &resp,
-        id,
-        &shown_photos(split, canvas, [(img_rect, main_area, wipe.main_turn), (before_img, areas[0], before_turn)]),
-    );
+    loupe_context_menu(app, ui, &resp, id, &painted_at);
 }
 
 /// Names the loupe for screen readers as the grid names the same photo (file, rating, flag, label), not
@@ -487,28 +490,13 @@ fn announce_photo(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft
     crate::widgets::announce(resp, crate::i18n::tr_format!("Photo: {name}", name = super::grid::photo_spoken(&app.session.catalog, photo)));
 }
 
-/// A view's photo rect, its pane, and the turn its texture is drawn with ([`drawn_turn`]).
-type ShownView = (Rect, Rect, Option<(egui::Vec2, f64)>);
+/// Where a texture was painted: its outline on screen (moved and turned as it was drawn) and the
+/// clip it was painted under. A click is on the photo when it lands inside both.
+type Outline = ([Pos2; 4], Rect);
 
-/// Where the photos show, as they are drawn: the After view, and in a side-by-side or top-bottom
-/// view the Before view too, each as its outline (moved and turned by the Lightroom-style crop's
-/// pan and angle where `draw_slot` turns its texture) and the pane it is cut at (zoomed in, a
-/// photo reaches past it; alone, the canvas).
-fn shown_photos(
-    split: bool,
-    canvas: Rect,
-    [(after, after_pane, after_turn), (before, before_pane, before_turn)]: [ShownView; 2],
-) -> Vec<([Pos2; 4], Rect)> {
-    if split {
-        vec![(turned_corners(after, after_turn), after_pane), (turned_corners(before, before_turn), before_pane)]
-    } else {
-        vec![(turned_corners(after, after_turn), canvas)]
-    }
-}
-
-/// Whether `p` lands on one of the photos `shown_photos` lists: inside its pane and its outline.
-fn on_photo(photos: &[([Pos2; 4], Rect)], p: Pos2) -> bool {
-    photos.iter().any(|(q, pane)| pane.contains(p) && in_quad(q, p))
+/// Whether `p` lands on one of the textures painted this frame.
+fn on_photo(photos: &[Outline], p: Pos2) -> bool {
+    photos.iter().any(|(q, clip)| clip.contains(p) && in_quad(q, p))
 }
 
 /// Whether `p` lies inside (or on the edge of) the convex quadrilateral `q`, corners in order: on
@@ -570,7 +558,7 @@ fn crop_display(app: &mut LightcraftApp, d: &DevelopSettings, map: &CanvasMap, c
 
 /// The loupe's right-click menu: zoom commands and the grid's photo menu on the photo; around it,
 /// the Loupe Background colours (issue #4102).
-fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId, photos: &[([Pos2; 4], Rect)]) {
+fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId, photos: &[Outline]) {
     use craft::ui::contract::Show as _;
     // where the right-click that opened the menu landed, kept while the menu stays open
     let key = egui::Id::unique("loupe-menu-background");
@@ -767,14 +755,19 @@ fn wipe_cut(app: &LightcraftApp, id: PhotoId, turn: Option<(egui::Vec2, f64)>, [
 /// the edits with that look. With `\` held, the Before view covers the canvas and there is no
 /// side to draw. A Before picture drawn unlike the After view ([`Wipe::agrees`]) would not meet it at the line: the
 /// side stays empty until its render agrees.
-fn draw_wipe_before(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, id: PhotoId, ppp: f32, w: &Wipe, show_before: bool) {
+fn draw_wipe_before(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, id: PhotoId, ppp: f32, w: &Wipe, show_before: bool) -> Option<Outline> {
     if show_before || !matches!(app.ui.before_after, BeforeAfter::Split | BeforeAfter::SplitTopBottom) {
-        return;
+        return None;
     }
     let side = crate::region::window_clip(app.ui.before_after, true, w.canvas, w.canvas, w.cut);
-    let shown =
-        if w.agrees { draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: w.img, clip: side, turn: w.before_turn }).0 } else { "none" };
+    let (shown, outline) = if w.agrees {
+        let (shown, _, outline) = draw_slot(app, p, id, ppp, &SlotDraw { slot: Slot::Before, r: w.img, clip: side, turn: w.before_turn });
+        (shown, outline)
+    } else {
+        ("none", None)
+    };
     none_message(app, ui, p, side, id, Slot::Before, shown);
+    outline
 }
 
 /// Plan stand-ins after requesting the foreground views. Decodes wait for those views. Returns
@@ -1431,7 +1424,7 @@ fn request_camera_full(
 /// there: only where the window will go (`cover`, see [`window_cover`]). A window capped smaller
 /// than the view leaves strips around it, and those keep the developed whole-frame render rather
 /// than an unlabelled camera JPEG (CodeRabbit on #3544). Whether it was drawn (`Some`), and then
-/// whether it is the one matched to LightCraft's render.
+/// whether it is the one matched to LightCraft's render and where it was painted.
 fn draw_camera_full(
     app: &LightcraftApp,
     p: &egui::Painter,
@@ -1440,14 +1433,15 @@ fn draw_camera_full(
     display_aspect: f32,
     cover: Option<Rect>,
     asked: &CameraFull,
-) -> Option<bool> {
+) -> Option<(bool, Outline)> {
     let cover = cover.filter(|_| asked.wanted)?;
     let tex = app.renderer.textures.get(&Slot::QuickFull).filter(|t| t.photo == id)?;
     if !crate::region::same_aspect(tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32, display_aspect) {
         return None;
     }
-    p.with_clip_rect(p.clip_rect().intersect(cover)).image(tex.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    Some(asked.matched == Some(tex.key))
+    let clip = p.clip_rect().intersect(cover);
+    p.with_clip_rect(clip).image(tex.id(), img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    Some((asked.matched == Some(tex.key), (turned_corners(img_rect, None), clip)))
 }
 
 /// Where on screen the requested window renders go (each its window's share of its view's drawn
@@ -1483,6 +1477,7 @@ fn draw_windows(
     windows: &[(WindowView, crate::region::RegionView)],
     [canvas, img_rect]: [Rect; 2],
     (show_before, split): (bool, bool),
+    painted_at: &mut Vec<Outline>,
 ) -> WindowsDrawn {
     let mut out = WindowsDrawn { any: false, shown: false };
     // (holding `\` in a wipe shows the Before everywhere: it is the Before view alone then; side by
@@ -1491,7 +1486,10 @@ fn draw_windows(
     for (v, view) in windows {
         let mode = if before_alone { BeforeAfter::Original } else { app.ui.before_after };
         let clip = crate::region::window_clip(mode, v.before, v.visible, canvas, img_rect);
-        let drawn = draw_window(&p.with_clip_rect(clip), app, ctx, v, view);
+        let clipped = p.with_clip_rect(clip);
+        let at = draw_window(&clipped, app, ctx, v, view);
+        painted_at.extend(at.map(|r| (turned_corners(r, None), clipped.clip_rect())));
+        let drawn = at.is_some();
         out.any |= drawn;
         out.shown |= drawn && (!v.before || before_alone);
     }
@@ -1652,19 +1650,22 @@ struct SlotDraw {
     turn: Option<(egui::Vec2, f64)>,
 }
 
-/// What a view slot shows, else the stand-ins. Returns what it drew.
-fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &SlotDraw) -> (&'static str, Rect) {
-    let Some((tex, what)) = slot_texture(app, id, v.slot) else { return ("none", v.r) };
+/// What a view slot shows, else the stand-ins. Returns what it drew, the rect it fitted it in, and
+/// where it painted it (the fitted rect as turned, under the clip).
+fn draw_slot(app: &LightcraftApp, p: &egui::Painter, id: PhotoId, ppp: f32, v: &SlotDraw) -> (&'static str, Rect, Option<Outline>) {
+    let Some((tex, what)) = slot_texture(app, id, v.slot) else { return ("none", v.r, None) };
     let image_rect = snap_fit_rect(fit_texture_rect(v.r, tex.size), tex.size, ppp);
     let painter = p.with_clip_rect(v.clip);
-    match v.turn.filter(|_| turns_texture(what, tex.look)) {
+    let turn = v.turn.filter(|_| turns_texture(what, tex.look));
+    let outline = (turned_corners(image_rect, turn), painter.clip_rect());
+    match turn {
         // the image turns with the crop angle; the frame around it stays put
         Some((pan, angle)) => crop::draw_rotated_image(&painter, tex.id(), image_rect.translate(pan), angle),
         None => {
             painter.image(tex.id(), image_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
     }
-    (what, image_rect)
+    (what, image_rect, Some(outline))
 }
 
 /// What may stand in for the Before view of `id` until its own render arrives: only a thumbnail whose pixels are a
@@ -2160,16 +2161,16 @@ pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response,
 mod tests {
     /// The right-click hit test follows the photo as it is drawn: turned by the crop angle, a
     /// corner that reaches past the upright rect is the photo, and the canvas it uncovers inside
-    /// that rect is not (issue #4102).
+    /// that rect is not; a clip cuts what reaches past it (issue #4102).
     #[test]
     fn a_turned_photo_is_hit_where_it_is_drawn() {
         use egui::{Rect, pos2, vec2};
         let canvas = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 800.0));
         let img = Rect::from_min_max(pos2(300.0, 300.0), pos2(700.0, 500.0));
-        let turned = super::shown_photos(false, canvas, [(img, canvas, Some((vec2(0.0, 0.0), 30.0))), (img, canvas, None)]);
-        let upright = super::shown_photos(false, canvas, [(img, canvas, None), (img, canvas, None)]);
-        // the top-left corner turns 30° about the centre (500, 400)
-        let corner = super::turned_corners(img, Some((vec2(0.0, 0.0), 30.0)))[0];
+        let turn = Some((vec2(0.0, 0.0), 30.0));
+        let turned = [(super::turned_corners(img, turn), canvas)];
+        let upright = [(super::turned_corners(img, None), canvas)];
+        let corner = super::turned_corners(img, turn)[0];
         let beyond = corner + (corner - img.center()).normalized() * -4.0;
         assert!(!img.contains(beyond), "the point lies outside the upright rect: {beyond:?}");
         assert!(super::on_photo(&turned, beyond), "the turned corner is the photo");
@@ -2177,10 +2178,51 @@ mod tests {
         assert!(super::on_photo(&upright, uncovered), "upright, that corner is the photo");
         assert!(!super::on_photo(&turned, uncovered), "turned, it is exposed canvas");
         assert!(super::on_photo(&turned, img.center()), "the middle stays the photo");
-        // a pane cuts what reaches past it
         let pane = Rect::from_min_max(pos2(0.0, 0.0), pos2(500.0, 800.0));
-        let split = super::shown_photos(true, canvas, [(img, pane, None), (img, pane, None)]);
-        assert!(!super::on_photo(&split, pos2(600.0, 400.0)), "past the pane is not the photo");
+        assert!(!super::on_photo(&[(super::turned_corners(img, None), pane)], pos2(600.0, 400.0)), "past the clip is not the photo");
+    }
+
+    /// `draw_slot` reports where it painted, not the view's rect: a texture of another aspect (the
+    /// previous crop's render while the uncropped one loads) is fitted inside the rect, and the
+    /// gap beside it is canvas; a render that already has the angle in its pixels is reported
+    /// upright, as it is drawn (issue #4102).
+    #[test]
+    fn a_slot_reports_the_fitted_texture_it_painted() {
+        use crate::render::{Slot, Tex};
+        use egui::{Rect, pos2, vec2};
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
+        let id = app.session.catalog.photos().next().map(|p| p.id).expect("a demo photo");
+        let ctx = egui::Context::default();
+        let square = |look: Option<(u64, bool)>| Tex {
+            look,
+            key: 1,
+            photo: id,
+            tex: ctx.load_texture("square", egui::ColorImage::new([32, 32], vec![egui::Color32::GRAY; 32 * 32]), Default::default()),
+            native: None,
+            size: [32, 32],
+            histogram: None,
+            ms: 0.0,
+            quick: None,
+            full_res: false,
+            first_pixel: None,
+            pixels: None,
+            slide_photo: None,
+        };
+        let canvas = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 800.0));
+        let r = Rect::from_min_max(pos2(200.0, 200.0), pos2(800.0, 600.0));
+        let p = egui::Painter::new(ctx.clone(), egui::LayerId::background(), canvas);
+        let draw =
+            |app: &crate::LightcraftApp, turn| super::draw_slot(app, &p, id, 1.0, &super::SlotDraw { slot: Slot::Main, r, clip: canvas, turn }).2;
+        app.renderer.textures.insert(Slot::Main, square(None));
+        let outline = [draw(&app, None).expect("a texture is painted")];
+        assert!(super::on_photo(&outline, r.center()), "the middle is the photo");
+        let gap = pos2(r.left() + 20.0, r.center().y);
+        assert!(r.contains(gap) && !super::on_photo(&outline, gap), "the gap beside the fitted square is canvas");
+        // the last settled render has the crop and its angle in its pixels: drawn, and hit, upright
+        app.renderer.textures.insert(Slot::Main, square(Some((0, true))));
+        let settled = [draw(&app, Some((vec2(0.0, 0.0), 30.0))).expect("a texture is painted")];
+        let corner = pos2(r.center().x - 195.0, r.top() + 5.0);
+        assert!(super::on_photo(&settled, corner), "the upright square's corner is the photo");
     }
 
     /// Names on overlapping face boxes don't cover each other: the second label moves clear of the first, and a
