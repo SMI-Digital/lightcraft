@@ -248,3 +248,38 @@ fn canvas_text_reads_at_4_5_to_1_on_every_fixed_background() {
         }
     }
 }
+
+/// With no photo selected the Detail view still shows the chosen colour, so its message reads on
+/// it: dark on White in the dark Charcoal theme, the theme's own text on Theme Color.
+#[test]
+fn the_no_photo_message_reads_on_the_chosen_colour() {
+    use crate::widgets::button::contrast;
+    let mut h = loupe();
+    assert_eq!(h.app.ui.settings.theme(Some(egui::Theme::Dark)), crate::theme::ThemeKind::Charcoal, "the dark theme");
+    h.app.session.selection = lightcraft_engine::Selection::default();
+    h.snapshot(SETTLE);
+    let t = crate::theme::Tokens::get(&h.view.ctx);
+    // (the right panel says "No photo selected" too, on its own panel colour: only the canvas's counts)
+    let on_canvas = |h: &Headless, text: &str| {
+        fn find(shape: &egui::epaint::Shape, text: &str, canvas: egui::Rect) -> Option<egui::Color32> {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.job.text == text && canvas.contains(t.visual_bounding_rect().center()) => {
+                    t.galley.job.sections.first().map(|s| s.format.color)
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().find_map(|s| find(s, text, canvas)),
+                _ => None,
+            }
+        }
+        let canvas = h.app.canvas_rect.expect("the loupe has a canvas");
+        h.view.painted_shapes().iter().find_map(|s| find(s, text, canvas)).expect("the message is painted on the canvas")
+    };
+    let title = |h: &Headless| on_canvas(h, "No photo selected");
+    let hint = |h: &Headless| on_canvas(h, "Choose a photo in the grid or filmstrip");
+    assert_eq!(title(&h), t.text_label, "Theme Color keeps the theme's text");
+    set(&mut h, json!({"color": "white"}));
+    h.snapshot(SETTLE);
+    for (name, c) in [("title", title(&h)), ("hint", hint(&h))] {
+        let ratio = contrast(c, egui::Color32::WHITE);
+        assert!(ratio >= 4.5, "the {name} reads at 4.5:1 on white: {c:?} at {ratio:.2}:1");
+    }
+}

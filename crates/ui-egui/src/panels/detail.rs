@@ -471,7 +471,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !fullscreen {
         photo.preview_only.as_deref().inspect(|why| preview_only_pill(ui, canvas, why));
     }
-    loupe_context_menu(app, ui, &resp, id, &shown_photos(split, [(img_rect, main_area), (before_img, areas[0])]));
+    let before_turn = drawn_turn(app, id, Slot::Before, turn);
+    loupe_context_menu(
+        app,
+        ui,
+        &resp,
+        id,
+        &shown_photos(split, canvas, [(img_rect, main_area, wipe.main_turn), (before_img, areas[0], before_turn)]),
+    );
 }
 
 /// Names the loupe for screen readers as the grid names the same photo (file, rating, flag, label), not
@@ -480,10 +487,36 @@ fn announce_photo(app: &LightcraftApp, resp: &egui::Response, photo: &lightcraft
     crate::widgets::announce(resp, crate::i18n::tr_format!("Photo: {name}", name = super::grid::photo_spoken(&app.session.catalog, photo)));
 }
 
-/// Where the photos show: the After view, and in a side-by-side or top-bottom view the Before view
-/// too, each cut at its pane (zoomed in, a photo reaches past it).
-fn shown_photos(split: bool, [(after, after_pane), (before, before_pane)]: [(Rect, Rect); 2]) -> Vec<Rect> {
-    if split { vec![after.intersect(after_pane), before.intersect(before_pane)] } else { vec![after] }
+/// A view's photo rect, its pane, and the turn its texture is drawn with ([`drawn_turn`]).
+type ShownView = (Rect, Rect, Option<(egui::Vec2, f64)>);
+
+/// Where the photos show, as they are drawn: the After view, and in a side-by-side or top-bottom
+/// view the Before view too, each as its outline (moved and turned by the Lightroom-style crop's
+/// pan and angle where `draw_slot` turns its texture) and the pane it is cut at (zoomed in, a
+/// photo reaches past it; alone, the canvas).
+fn shown_photos(
+    split: bool,
+    canvas: Rect,
+    [(after, after_pane, after_turn), (before, before_pane, before_turn)]: [ShownView; 2],
+) -> Vec<([Pos2; 4], Rect)> {
+    if split {
+        vec![(turned_corners(after, after_turn), after_pane), (turned_corners(before, before_turn), before_pane)]
+    } else {
+        vec![(turned_corners(after, after_turn), canvas)]
+    }
+}
+
+/// Whether `p` lands on one of the photos `shown_photos` lists: inside its pane and its outline.
+fn on_photo(photos: &[([Pos2; 4], Rect)], p: Pos2) -> bool {
+    photos.iter().any(|(q, pane)| pane.contains(p) && in_quad(q, p))
+}
+
+/// Whether `p` lies inside (or on the edge of) the convex quadrilateral `q`, corners in order: on
+/// the same side of all four edges.
+fn in_quad(q: &[Pos2; 4], p: Pos2) -> bool {
+    let side = |i: usize| (q[(i + 1) % 4] - q[i]).x * (p - q[i]).y - (q[(i + 1) % 4] - q[i]).y * (p - q[i]).x;
+    let s = [side(0), side(1), side(2), side(3)];
+    s.iter().all(|v| *v >= 0.0) || s.iter().all(|v| *v <= 0.0)
 }
 
 /// The Lightroom-style crop's display transform, as `(on, pan, angle)`: the image turns with the
@@ -537,12 +570,12 @@ fn crop_display(app: &mut LightcraftApp, d: &DevelopSettings, map: &CanvasMap, c
 
 /// The loupe's right-click menu: zoom commands and the grid's photo menu on the photo; around it,
 /// the Loupe Background colours (issue #4102).
-fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId, photos: &[Rect]) {
+fn loupe_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, id: PhotoId, photos: &[([Pos2; 4], Rect)]) {
     use craft::ui::contract::Show as _;
     // where the right-click that opened the menu landed, kept while the menu stays open
     let key = egui::Id::unique("loupe-menu-background");
     if resp.secondary_clicked() {
-        let around = resp.interact_pointer_pos().is_some_and(|p| !photos.iter().any(|r| r.contains(p)));
+        let around = resp.interact_pointer_pos().is_some_and(|p| !on_photo(photos, p));
         resp.ctx.data_mut(|d| d.insert_temp(key, around));
     }
     let around = resp.ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
@@ -1737,11 +1770,21 @@ fn paint_badge(p: &egui::Painter, bg: Rect, g: std::sync::Arc<egui::Galley>) {
 
 /// No photo is active: the empty-library message if the library is empty, else "No photo selected".
 fn show_no_photo(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect) {
+    // on the chosen Loupe Background, in text that reads on it
+    let t = background_text(app, &Tokens::get(ui.ctx()));
     if super::empty_library::shown(&app.session) {
-        super::empty_library::show(app, ui, canvas);
+        super::empty_library::show_in(app, ui, &t, canvas);
     } else {
-        super::empty_message(ui, canvas, "No photo selected", "Choose a photo in the grid or filmstrip");
+        super::empty_message_in(ui, &t, canvas, "No photo selected", "Choose a photo in the grid or filmstrip");
     }
+}
+
+/// Text for what is painted straight on the chosen Loupe Background with no photo in front of it
+/// (no soft-proofing surround either): the theme's on Theme Color, else `canvas_palette`'s.
+fn background_text(app: &LightcraftApp, t: &Tokens) -> Tokens {
+    let Some(bg) = app.ui.settings.loupe_background.color() else { return *t };
+    let (text, text_dim) = canvas_palette(bg);
+    Tokens { text, text_label: text, text_dim, ..*t }
 }
 
 /// The margin round the photo: none full screen, wide in the crop tool.
@@ -2115,6 +2158,31 @@ pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response,
 
 #[cfg(test)]
 mod tests {
+    /// The right-click hit test follows the photo as it is drawn: turned by the crop angle, a
+    /// corner that reaches past the upright rect is the photo, and the canvas it uncovers inside
+    /// that rect is not (issue #4102).
+    #[test]
+    fn a_turned_photo_is_hit_where_it_is_drawn() {
+        use egui::{Rect, pos2, vec2};
+        let canvas = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 800.0));
+        let img = Rect::from_min_max(pos2(300.0, 300.0), pos2(700.0, 500.0));
+        let turned = super::shown_photos(false, canvas, [(img, canvas, Some((vec2(0.0, 0.0), 30.0))), (img, canvas, None)]);
+        let upright = super::shown_photos(false, canvas, [(img, canvas, None), (img, canvas, None)]);
+        // the top-left corner turns 30° about the centre (500, 400)
+        let corner = super::turned_corners(img, Some((vec2(0.0, 0.0), 30.0)))[0];
+        let beyond = corner + (corner - img.center()).normalized() * -4.0;
+        assert!(!img.contains(beyond), "the point lies outside the upright rect: {beyond:?}");
+        assert!(super::on_photo(&turned, beyond), "the turned corner is the photo");
+        let uncovered = img.left_top() + vec2(4.0, 4.0);
+        assert!(super::on_photo(&upright, uncovered), "upright, that corner is the photo");
+        assert!(!super::on_photo(&turned, uncovered), "turned, it is exposed canvas");
+        assert!(super::on_photo(&turned, img.center()), "the middle stays the photo");
+        // a pane cuts what reaches past it
+        let pane = Rect::from_min_max(pos2(0.0, 0.0), pos2(500.0, 800.0));
+        let split = super::shown_photos(true, canvas, [(img, pane, None), (img, pane, None)]);
+        assert!(!super::on_photo(&split, pos2(600.0, 400.0)), "past the pane is not the photo");
+    }
+
     /// Names on overlapping face boxes don't cover each other: the second label moves clear of the first, and a
     /// box on its own keeps its label against it.
     #[test]
